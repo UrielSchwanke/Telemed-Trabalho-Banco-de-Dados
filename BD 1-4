@@ -1,0 +1,1341 @@
+-- =====================================================================
+--  TELEMED+  |  Banco de dados do app de Telemedicina e Autoatendimento
+--  SGBD: MySQL 8.0+
+--  Arquivo 01 - Estrutura (tabelas, chaves, índices, particionamento)
+-- =====================================================================
+
+DROP DATABASE IF EXISTS telemed;
+CREATE DATABASE telemed
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_0900_ai_ci;
+USE telemed;
+
+-- ---------------------------------------------------------------------
+-- 1. CADASTROS BÁSICOS
+-- ---------------------------------------------------------------------
+
+-- Todo mundo que faz login no app (paciente, profissional ou admin)
+CREATE TABLE usuarios (
+  id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  nome            VARCHAR(120)  NOT NULL,
+  email           VARCHAR(150)  NOT NULL,
+  senha_hash      VARCHAR(255)  NOT NULL,
+  cpf             CHAR(11)      NOT NULL,
+  telefone        VARCHAR(20),
+  data_nascimento DATE,
+  sexo            ENUM('F','M','O') ,
+  tipo            ENUM('paciente','profissional','admin') NOT NULL,
+  ativo           BOOLEAN       NOT NULL DEFAULT TRUE,
+  aceite_lgpd_em  DATETIME,                       -- consentimento LGPD
+  criado_em       DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  atualizado_em   DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_usuarios_email (email),
+  UNIQUE KEY uk_usuarios_cpf   (cpf),
+  KEY idx_usuarios_tipo (tipo)
+) ENGINE=InnoDB;
+
+CREATE TABLE convenios (
+  id           SMALLINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  nome         VARCHAR(100) NOT NULL,
+  registro_ans VARCHAR(10),
+  UNIQUE KEY uk_convenios_nome (nome)
+) ENGINE=InnoDB;
+
+CREATE TABLE pacientes (
+  id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  usuario_id      INT UNSIGNED NOT NULL,
+  cartao_sus      CHAR(15),
+  convenio_id     SMALLINT UNSIGNED NULL,
+  tipo_sanguineo  ENUM('A+','A-','B+','B-','AB+','AB-','O+','O-'),
+  alergias        VARCHAR(255),
+  cidade          VARCHAR(80),
+  uf              CHAR(2),
+  UNIQUE KEY uk_pacientes_usuario (usuario_id),
+  KEY idx_pacientes_uf (uf),
+  CONSTRAINT fk_pac_usuario  FOREIGN KEY (usuario_id)  REFERENCES usuarios(id)  ON DELETE CASCADE,
+  CONSTRAINT fk_pac_convenio FOREIGN KEY (convenio_id) REFERENCES convenios(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE especialidades (
+  id        SMALLINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  nome      VARCHAR(80) NOT NULL,
+  descricao VARCHAR(255),
+  UNIQUE KEY uk_especialidades_nome (nome)
+) ENGINE=InnoDB;
+
+CREATE TABLE profissionais (
+  id               INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  usuario_id       INT UNSIGNED NOT NULL,
+  especialidade_id SMALLINT UNSIGNED NOT NULL,
+  conselho         ENUM('CRM','COREN','CRP','CRN','CREFITO','CRF') NOT NULL,
+  numero_registro  VARCHAR(15) NOT NULL,
+  uf_registro      CHAR(2)     NOT NULL,
+  valor_consulta   DECIMAL(8,2) NOT NULL DEFAULT 0,
+  nota_media       DECIMAL(3,2) NOT NULL DEFAULT 0,   -- atualizada por trigger
+  total_avaliacoes INT UNSIGNED NOT NULL DEFAULT 0,
+  UNIQUE KEY uk_prof_usuario  (usuario_id),
+  UNIQUE KEY uk_prof_registro (conselho, numero_registro, uf_registro),
+  KEY idx_prof_especialidade (especialidade_id),
+  CONSTRAINT fk_prof_usuario FOREIGN KEY (usuario_id)       REFERENCES usuarios(id) ON DELETE CASCADE,
+  CONSTRAINT fk_prof_espec   FOREIGN KEY (especialidade_id) REFERENCES especialidades(id)
+) ENGINE=InnoDB;
+
+-- Grade semanal de atendimento do profissional
+CREATE TABLE disponibilidades (
+  id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  profissional_id INT UNSIGNED NOT NULL,
+  dia_semana      TINYINT UNSIGNED NOT NULL,          -- 1=domingo ... 7=sábado (DAYOFWEEK)
+  hora_inicio     TIME NOT NULL,
+  hora_fim        TIME NOT NULL,
+  duracao_min     TINYINT UNSIGNED NOT NULL DEFAULT 30,
+  KEY idx_disp_prof_dia (profissional_id, dia_semana),
+  CONSTRAINT fk_disp_prof FOREIGN KEY (profissional_id) REFERENCES profissionais(id) ON DELETE CASCADE,
+  CONSTRAINT ck_disp_dia  CHECK (dia_semana BETWEEN 1 AND 7),
+  CONSTRAINT ck_disp_hora CHECK (hora_fim > hora_inicio)
+) ENGINE=InnoDB;
+
+-- ---------------------------------------------------------------------
+-- 2. AUTOATENDIMENTO E TRIAGEM
+-- ---------------------------------------------------------------------
+
+CREATE TABLE sintomas (
+  id    SMALLINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  nome  VARCHAR(80) NOT NULL,
+  peso  TINYINT UNSIGNED NOT NULL DEFAULT 1,          -- gravidade usada na pontuação
+  especialidade_sugerida_id SMALLINT UNSIGNED NULL,
+  UNIQUE KEY uk_sintomas_nome (nome),
+  CONSTRAINT fk_sint_espec FOREIGN KEY (especialidade_sugerida_id) REFERENCES especialidades(id)
+) ENGINE=InnoDB;
+
+-- Triagem feita pelo próprio paciente no app (classificação estilo Manchester)
+CREATE TABLE triagens (
+  id                  BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  paciente_id         INT UNSIGNED NOT NULL,
+  data_hora           DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  queixa_principal    VARCHAR(255),
+  pontuacao           SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  classificacao_risco ENUM('azul','verde','amarelo','laranja','vermelho') NOT NULL DEFAULT 'azul',
+  encaminhamento      ENUM('autocuidado','teleconsulta','presencial','emergencia') NOT NULL DEFAULT 'autocuidado',
+  especialidade_sugerida_id SMALLINT UNSIGNED NULL,
+  KEY idx_triagem_paciente (paciente_id, data_hora),
+  KEY idx_triagem_risco_data (classificacao_risco, data_hora),
+  CONSTRAINT fk_tri_paciente FOREIGN KEY (paciente_id) REFERENCES pacientes(id) ON DELETE CASCADE,
+  CONSTRAINT fk_tri_espec    FOREIGN KEY (especialidade_sugerida_id) REFERENCES especialidades(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE triagem_sintomas (
+  triagem_id  BIGINT UNSIGNED   NOT NULL,
+  sintoma_id  SMALLINT UNSIGNED NOT NULL,
+  intensidade TINYINT UNSIGNED  NOT NULL,            -- 1 a 10
+  PRIMARY KEY (triagem_id, sintoma_id),
+  KEY idx_ts_sintoma (sintoma_id),
+  CONSTRAINT fk_ts_triagem FOREIGN KEY (triagem_id) REFERENCES triagens(id) ON DELETE CASCADE,
+  CONSTRAINT fk_ts_sintoma FOREIGN KEY (sintoma_id) REFERENCES sintomas(id),
+  CONSTRAINT ck_ts_intens  CHECK (intensidade BETWEEN 1 AND 10)
+) ENGINE=InnoDB;
+
+-- Cada uso de um serviço de autoatendimento (totem/app/chatbot)
+CREATE TABLE autoatendimentos (
+  id            BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  usuario_id    INT UNSIGNED NOT NULL,
+  servico       ENUM('agendamento','cancelamento','reagendamento','segunda_via',
+                     'resultado_exame','triagem','faq','chat') NOT NULL,
+  canal         ENUM('app','web','totem','whatsapp') NOT NULL DEFAULT 'app',
+  data_hora     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  duracao_seg   SMALLINT UNSIGNED,
+  resolvido     BOOLEAN NOT NULL DEFAULT TRUE,     -- FALSE = precisou de atendente humano
+  KEY idx_auto_servico_data (servico, data_hora),
+  KEY idx_auto_usuario (usuario_id),
+  CONSTRAINT fk_auto_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- ---------------------------------------------------------------------
+-- 3. AGENDA, CONSULTA E PRONTUÁRIO
+-- ---------------------------------------------------------------------
+
+CREATE TABLE agendamentos (
+  id                  BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  paciente_id         INT UNSIGNED NOT NULL,
+  profissional_id     INT UNSIGNED NOT NULL,
+  triagem_id          BIGINT UNSIGNED NULL,
+  data_hora           DATETIME NOT NULL,
+  modalidade          ENUM('teleconsulta','presencial') NOT NULL DEFAULT 'teleconsulta',
+  status              ENUM('agendado','confirmado','em_andamento','realizado','cancelado','faltou')
+                      NOT NULL DEFAULT 'agendado',
+  canal_origem        ENUM('app','autoatendimento','central') NOT NULL DEFAULT 'app',
+  motivo_cancelamento VARCHAR(255),
+  criado_em           DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_ag_prof_data   (profissional_id, data_hora),
+  KEY idx_ag_pac_data    (paciente_id, data_hora),
+  KEY idx_ag_status_data (status, data_hora),
+  CONSTRAINT fk_ag_paciente FOREIGN KEY (paciente_id)     REFERENCES pacientes(id),
+  CONSTRAINT fk_ag_prof     FOREIGN KEY (profissional_id) REFERENCES profissionais(id),
+  CONSTRAINT fk_ag_triagem  FOREIGN KEY (triagem_id)      REFERENCES triagens(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+-- Consulta realizada = registro do prontuário eletrônico
+CREATE TABLE consultas (
+  id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  agendamento_id  BIGINT UNSIGNED NOT NULL,
+  inicio          DATETIME NOT NULL,
+  fim             DATETIME,
+  sala_video      VARCHAR(255),                 -- link da sala (Jitsi/WebRTC)
+  anamnese        TEXT,
+  diagnostico     VARCHAR(255),
+  cid10           VARCHAR(6),
+  conduta         TEXT,
+  UNIQUE KEY uk_cons_agendamento (agendamento_id),
+  KEY idx_cons_cid (cid10),
+  KEY idx_cons_inicio (inicio),
+  CONSTRAINT fk_cons_ag FOREIGN KEY (agendamento_id) REFERENCES agendamentos(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE prescricoes (
+  id           BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  consulta_id  BIGINT UNSIGNED NOT NULL,
+  medicamento  VARCHAR(120) NOT NULL,
+  dosagem      VARCHAR(40),
+  posologia    VARCHAR(120),
+  duracao_dias SMALLINT UNSIGNED,
+  criado_em    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_presc_consulta (consulta_id),
+  KEY idx_presc_medicamento (medicamento),
+  CONSTRAINT fk_presc_cons FOREIGN KEY (consulta_id) REFERENCES consultas(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE exames_solicitados (
+  id           BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  consulta_id  BIGINT UNSIGNED NOT NULL,
+  exame        VARCHAR(120) NOT NULL,
+  status       ENUM('solicitado','agendado','resultado_disponivel') NOT NULL DEFAULT 'solicitado',
+  resultado_url VARCHAR(255),
+  KEY idx_exame_consulta (consulta_id),
+  CONSTRAINT fk_exame_cons FOREIGN KEY (consulta_id) REFERENCES consultas(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE pagamentos (
+  id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  agendamento_id BIGINT UNSIGNED NOT NULL,
+  valor          DECIMAL(8,2) NOT NULL,
+  metodo         ENUM('pix','cartao','convenio','boleto') NOT NULL,
+  status         ENUM('pendente','pago','estornado') NOT NULL DEFAULT 'pendente',
+  pago_em        DATETIME,
+  UNIQUE KEY uk_pag_agendamento (agendamento_id),
+  KEY idx_pag_status (status, pago_em),
+  CONSTRAINT fk_pag_ag FOREIGN KEY (agendamento_id) REFERENCES agendamentos(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE avaliacoes (
+  id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  consulta_id BIGINT UNSIGNED NOT NULL,
+  nota        TINYINT UNSIGNED NOT NULL,
+  comentario  VARCHAR(500),
+  criado_em   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_aval_consulta (consulta_id),
+  CONSTRAINT fk_aval_cons FOREIGN KEY (consulta_id) REFERENCES consultas(id) ON DELETE CASCADE,
+  CONSTRAINT ck_aval_nota CHECK (nota BETWEEN 1 AND 5)
+) ENGINE=InnoDB;
+
+-- ---------------------------------------------------------------------
+-- 4. TABELAS DE ALTO VOLUME ("BIG DATA") - PARTICIONADAS POR ANO
+--    Obs.: no MySQL, tabela particionada não aceita FOREIGN KEY,
+--    e a coluna da partição precisa fazer parte da PRIMARY KEY.
+--    A integridade é garantida pela API e pelos índices.
+-- ---------------------------------------------------------------------
+
+-- Sinais vitais enviados pelo paciente ou por dispositivos IoT/wearables
+CREATE TABLE sinais_vitais (
+  id          BIGINT UNSIGNED AUTO_INCREMENT,
+  paciente_id INT UNSIGNED NOT NULL,
+  data_hora   DATETIME NOT NULL,
+  tipo        ENUM('frequencia_cardiaca','spo2','pressao_sistolica',
+                   'pressao_diastolica','temperatura','glicemia') NOT NULL,
+  valor       DECIMAL(6,2) NOT NULL,
+  origem      ENUM('manual','dispositivo') NOT NULL DEFAULT 'manual',
+  PRIMARY KEY (id, data_hora),
+  KEY idx_sv_paciente_tipo_data (paciente_id, tipo, data_hora)
+) ENGINE=InnoDB
+PARTITION BY RANGE (YEAR(data_hora)) (
+  PARTITION p2024 VALUES LESS THAN (2025),
+  PARTITION p2025 VALUES LESS THAN (2026),
+  PARTITION p2026 VALUES LESS THAN (2027),
+  PARTITION p2027 VALUES LESS THAN (2028),
+  PARTITION pmax  VALUES LESS THAN MAXVALUE
+);
+
+-- Trilha de auditoria (LGPD: quem acessou/alterou o quê e quando)
+CREATE TABLE logs_auditoria (
+  id          BIGINT UNSIGNED AUTO_INCREMENT,
+  usuario_id  INT UNSIGNED NULL,
+  acao        VARCHAR(40)  NOT NULL,          -- LOGIN, INSERT, UPDATE, VIEW_PRONTUARIO...
+  tabela      VARCHAR(40),
+  registro_id BIGINT UNSIGNED,
+  detalhes    VARCHAR(255),
+  ip          VARCHAR(45),
+  data_hora   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id, data_hora),
+  KEY idx_log_usuario_data (usuario_id, data_hora),
+  KEY idx_log_acao (acao)
+) ENGINE=InnoDB
+PARTITION BY RANGE (YEAR(data_hora)) (
+  PARTITION p2024 VALUES LESS THAN (2025),
+  PARTITION p2025 VALUES LESS THAN (2026),
+  PARTITION p2026 VALUES LESS THAN (2027),
+  PARTITION p2027 VALUES LESS THAN (2028),
+  PARTITION pmax  VALUES LESS THAN MAXVALUE
+);
+
+-- ---------------------------------------------------------------------
+-- 5. DADOS DE REFERÊNCIA (domínios fixos)
+-- ---------------------------------------------------------------------
+
+INSERT INTO especialidades (nome, descricao) VALUES
+ ('Clínica Geral',   'Atendimento primário e encaminhamentos'),
+ ('Cardiologia',     'Doenças do coração e do sistema circulatório'),
+ ('Dermatologia',    'Pele, cabelos e unhas'),
+ ('Pediatria',       'Saúde da criança e do adolescente'),
+ ('Psiquiatria',     'Saúde mental'),
+ ('Psicologia',      'Psicoterapia e acompanhamento psicológico'),
+ ('Endocrinologia',  'Hormônios e metabolismo'),
+ ('Ginecologia',     'Saúde da mulher'),
+ ('Ortopedia',       'Ossos, músculos e articulações'),
+ ('Neurologia',      'Sistema nervoso'),
+ ('Pneumologia',     'Sistema respiratório'),
+ ('Nutrição',        'Orientação alimentar'),
+ ('Gastroenterologia','Sistema digestório'),
+ ('Otorrinolaringologia','Ouvido, nariz e garganta'),
+ ('Fisioterapia',    'Reabilitação física');
+
+INSERT INTO convenios (nome, registro_ans) VALUES
+ ('Particular', NULL), ('SUS', NULL), ('Unimed', '000000'),
+ ('Bradesco Saúde', '000001'), ('SulAmérica', '000002'),
+ ('Amil', '000003'), ('Hapvida', '000004'), ('NotreDame Intermédica', '000005');
+
+INSERT INTO sintomas (nome, peso, especialidade_sugerida_id) VALUES
+ ('Febre',                    2, 1),
+ ('Tosse',                    1, 11),
+ ('Falta de ar',              5, 11),
+ ('Dor no peito',             5, 2),
+ ('Palpitação',               3, 2),
+ ('Dor de cabeça',            1, 10),
+ ('Tontura',                  2, 10),
+ ('Dor abdominal',            2, 13),
+ ('Náusea / vômito',          2, 13),
+ ('Diarreia',                 1, 13),
+ ('Manchas na pele',          1, 3),
+ ('Coceira',                  1, 3),
+ ('Dor nas costas',           1, 9),
+ ('Dor nas articulações',     1, 9),
+ ('Ansiedade',                2, 6),
+ ('Tristeza persistente',     2, 5),
+ ('Insônia',                  1, 5),
+ ('Dor de garganta',          1, 14),
+ ('Dor de ouvido',            1, 14),
+ ('Cansaço excessivo',        1, 7),
+ ('Sede excessiva',           2, 7),
+ ('Desmaio',                  5, 10),
+ ('Sangramento',              4, 1),
+ ('Confusão mental',          5, 10);
+
+-- =====================================================================
+--  TELEMED+  |  Arquivo 02 - Views, Triggers e Stored Procedures
+--  Rode depois do 01_schema.sql
+-- =====================================================================
+USE telemed;
+
+-- Variável de sessão usada pelo gerador de dados em massa para
+-- desligar as validações dos triggers durante a carga (@carga_massa = 1).
+
+-- =====================================================================
+-- VIEWS
+-- =====================================================================
+
+-- Agenda do dia/semana de cada profissional (tela "Minha agenda")
+CREATE OR REPLACE VIEW vw_agenda_profissional AS
+SELECT a.id               AS agendamento_id,
+       a.profissional_id,
+       up.nome            AS profissional,
+       e.nome             AS especialidade,
+       a.paciente_id,
+       uu.nome            AS paciente,
+       a.data_hora,
+       a.modalidade,
+       a.status,
+       t.classificacao_risco,
+       t.queixa_principal,
+       c.id               AS consulta_id,
+       c.sala_video,
+       (av.id IS NOT NULL) AS avaliada
+FROM agendamentos a
+JOIN profissionais p   ON p.id  = a.profissional_id
+JOIN usuarios up       ON up.id = p.usuario_id
+JOIN especialidades e  ON e.id  = p.especialidade_id
+JOIN pacientes pa      ON pa.id = a.paciente_id
+JOIN usuarios uu       ON uu.id = pa.usuario_id
+LEFT JOIN triagens t   ON t.id  = a.triagem_id
+LEFT JOIN consultas c  ON c.agendamento_id = a.id
+LEFT JOIN avaliacoes av ON av.consulta_id = c.id;
+
+-- Prontuário: histórico de consultas do paciente
+CREATE OR REPLACE VIEW vw_prontuario AS
+SELECT pa.id        AS paciente_id,
+       uu.nome      AS paciente,
+       c.id         AS consulta_id,
+       c.inicio,
+       c.fim,
+       up.nome      AS profissional,
+       e.nome       AS especialidade,
+       c.diagnostico,
+       c.cid10,
+       c.anamnese,
+       c.conduta,
+       (SELECT COUNT(*) FROM prescricoes pr WHERE pr.consulta_id = c.id)       AS qtd_prescricoes,
+       (SELECT COUNT(*) FROM exames_solicitados ex WHERE ex.consulta_id = c.id) AS qtd_exames
+FROM consultas c
+JOIN agendamentos a   ON a.id  = c.agendamento_id
+JOIN pacientes pa     ON pa.id = a.paciente_id
+JOIN usuarios uu      ON uu.id = pa.usuario_id
+JOIN profissionais p  ON p.id  = a.profissional_id
+JOIN usuarios up      ON up.id = p.usuario_id
+JOIN especialidades e ON e.id  = p.especialidade_id;
+
+-- Indicadores por especialidade (dashboard do admin)
+CREATE OR REPLACE VIEW vw_indicadores_especialidade AS
+SELECT e.nome AS especialidade,
+       COUNT(a.id)                                         AS total_agendamentos,
+       SUM(a.status = 'realizado')                         AS realizados,
+       SUM(a.status = 'cancelado')                         AS cancelados,
+       SUM(a.status = 'faltou')                            AS faltas,
+       ROUND(100 * SUM(a.status = 'faltou') / NULLIF(COUNT(a.id),0), 2) AS taxa_absenteismo_pct,
+       ROUND(100 * SUM(a.modalidade = 'teleconsulta') / NULLIF(COUNT(a.id),0), 2) AS pct_teleconsulta
+FROM especialidades e
+LEFT JOIN profissionais p ON p.especialidade_id = e.id
+LEFT JOIN agendamentos a  ON a.profissional_id  = p.id
+GROUP BY e.id, e.nome;
+
+-- Evolução mensal de agendamentos
+CREATE OR REPLACE VIEW vw_agendamentos_mensal AS
+SELECT DATE_FORMAT(data_hora, '%Y-%m') AS mes,
+       COUNT(*)                         AS total,
+       SUM(status = 'realizado')        AS realizados,
+       SUM(status = 'cancelado')        AS cancelados,
+       SUM(status = 'faltou')           AS faltas,
+       SUM(canal_origem = 'autoatendimento') AS via_autoatendimento
+FROM agendamentos
+GROUP BY DATE_FORMAT(data_hora, '%Y-%m');
+
+-- Resolutividade do autoatendimento (quanto foi resolvido sem atendente)
+CREATE OR REPLACE VIEW vw_autoatendimento_resolutividade AS
+SELECT servico,
+       canal,
+       COUNT(*)                                  AS acessos,
+       ROUND(100 * AVG(resolvido), 2)            AS pct_resolvido,
+       ROUND(AVG(duracao_seg))                   AS duracao_media_seg
+FROM autoatendimentos
+GROUP BY servico, canal;
+
+-- Último valor de cada sinal vital por paciente
+CREATE OR REPLACE VIEW vw_ultimos_sinais AS
+SELECT paciente_id, tipo, valor, data_hora
+FROM (
+  SELECT sv.*, ROW_NUMBER() OVER (PARTITION BY paciente_id, tipo ORDER BY data_hora DESC) AS rn
+  FROM sinais_vitais sv
+) x
+WHERE rn = 1;
+
+-- Ranking de profissionais
+CREATE OR REPLACE VIEW vw_ranking_profissionais AS
+SELECT p.id, u.nome, e.nome AS especialidade, p.nota_media, p.total_avaliacoes, p.valor_consulta
+FROM profissionais p
+JOIN usuarios u       ON u.id = p.usuario_id
+JOIN especialidades e ON e.id = p.especialidade_id
+WHERE u.ativo = TRUE;
+
+-- =====================================================================
+-- TRIGGERS
+-- =====================================================================
+DELIMITER $$
+
+-- Impede dois agendamentos ativos no mesmo horário para o mesmo profissional
+-- e impede agendar no passado.
+CREATE TRIGGER trg_agendamento_bi
+BEFORE INSERT ON agendamentos
+FOR EACH ROW
+BEGIN
+  IF @carga_massa IS NULL OR @carga_massa = 0 THEN
+    IF NEW.data_hora < NOW() THEN
+      SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Não é possível agendar em data passada.';
+    END IF;
+    IF EXISTS (SELECT 1 FROM agendamentos
+               WHERE profissional_id = NEW.profissional_id
+                 AND data_hora = NEW.data_hora
+                 AND status NOT IN ('cancelado','faltou')) THEN
+      SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Horário já ocupado para este profissional.';
+    END IF;
+  END IF;
+END$$
+
+-- Registra mudanças de status do agendamento na auditoria
+CREATE TRIGGER trg_agendamento_au
+AFTER UPDATE ON agendamentos
+FOR EACH ROW
+BEGIN
+  IF (@carga_massa IS NULL OR @carga_massa = 0) AND NEW.status <> OLD.status THEN
+    INSERT INTO logs_auditoria (usuario_id, acao, tabela, registro_id, detalhes)
+    VALUES (@usuario_logado, 'UPDATE_STATUS', 'agendamentos', NEW.id,
+            CONCAT(OLD.status, ' -> ', NEW.status));
+  END IF;
+END$$
+
+-- Atualiza a nota média do profissional a cada avaliação nova
+CREATE TRIGGER trg_avaliacao_ai
+AFTER INSERT ON avaliacoes
+FOR EACH ROW
+BEGIN
+  IF @carga_massa IS NULL OR @carga_massa = 0 THEN
+    UPDATE profissionais p
+    JOIN agendamentos a ON a.profissional_id = p.id
+    JOIN consultas c    ON c.agendamento_id = a.id
+    SET p.nota_media       = ROUND((p.nota_media * p.total_avaliacoes + NEW.nota) / (p.total_avaliacoes + 1), 2),
+        p.total_avaliacoes = p.total_avaliacoes + 1
+    WHERE c.id = NEW.consulta_id;
+  END IF;
+END$$
+
+-- Só permite avaliar consulta já finalizada
+CREATE TRIGGER trg_avaliacao_bi
+BEFORE INSERT ON avaliacoes
+FOR EACH ROW
+BEGIN
+  IF @carga_massa IS NULL OR @carga_massa = 0 THEN
+    IF (SELECT fim FROM consultas WHERE id = NEW.consulta_id) IS NULL THEN
+      SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'A consulta ainda não foi finalizada.';
+    END IF;
+  END IF;
+END$$
+
+-- =====================================================================
+-- STORED PROCEDURES
+-- =====================================================================
+
+-- ---------------------------------------------------------------------
+-- Triagem do autoatendimento.
+-- p_sintomas é um JSON: '[{"sintoma_id":3,"intensidade":8},{"sintoma_id":1,"intensidade":5}]'
+-- Calcula pontuação, classificação de risco, encaminhamento e especialidade.
+-- ---------------------------------------------------------------------
+CREATE PROCEDURE sp_registrar_triagem(
+  IN  p_paciente_id INT UNSIGNED,
+  IN  p_queixa      VARCHAR(255),
+  IN  p_sintomas    JSON,
+  OUT p_triagem_id  BIGINT UNSIGNED
+)
+BEGIN
+  DECLARE v_pontos    INT DEFAULT 0;
+  DECLARE v_critico   INT DEFAULT 0;
+  DECLARE v_risco     VARCHAR(10);
+  DECLARE v_encam     VARCHAR(15);
+  DECLARE v_espec     SMALLINT UNSIGNED;
+
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+  BEGIN
+    ROLLBACK;
+    RESIGNAL;
+  END;
+
+  START TRANSACTION;
+
+  INSERT INTO triagens (paciente_id, queixa_principal) VALUES (p_paciente_id, p_queixa);
+  SET p_triagem_id = LAST_INSERT_ID();
+
+  INSERT INTO triagem_sintomas (triagem_id, sintoma_id, intensidade)
+  SELECT p_triagem_id, j.sintoma_id, j.intensidade
+  FROM JSON_TABLE(p_sintomas, '$[*]' COLUMNS (
+         sintoma_id  SMALLINT UNSIGNED PATH '$.sintoma_id',
+         intensidade TINYINT UNSIGNED  PATH '$.intensidade')) AS j;
+
+  -- pontuação = soma(peso x intensidade); crítico = sintoma grave (peso 5) com intensidade >= 7
+  SELECT COALESCE(SUM(s.peso * ts.intensidade), 0),
+         COALESCE(SUM(s.peso = 5 AND ts.intensidade >= 7), 0)
+    INTO v_pontos, v_critico
+  FROM triagem_sintomas ts
+  JOIN sintomas s ON s.id = ts.sintoma_id
+  WHERE ts.triagem_id = p_triagem_id;
+
+  SET v_risco = CASE
+      WHEN v_critico > 0  THEN 'vermelho'
+      WHEN v_pontos >= 60 THEN 'laranja'
+      WHEN v_pontos >= 35 THEN 'amarelo'
+      WHEN v_pontos >= 12 THEN 'verde'
+      ELSE 'azul' END;
+
+  SET v_encam = CASE v_risco
+      WHEN 'vermelho' THEN 'emergencia'
+      WHEN 'laranja'  THEN 'presencial'
+      WHEN 'amarelo'  THEN 'teleconsulta'
+      WHEN 'verde'    THEN 'teleconsulta'
+      ELSE 'autocuidado' END;
+
+  -- especialidade do sintoma que mais pesou
+  SELECT s.especialidade_sugerida_id INTO v_espec
+  FROM triagem_sintomas ts
+  JOIN sintomas s ON s.id = ts.sintoma_id
+  WHERE ts.triagem_id = p_triagem_id
+  ORDER BY s.peso * ts.intensidade DESC
+  LIMIT 1;
+
+  UPDATE triagens
+     SET pontuacao = v_pontos,
+         classificacao_risco = v_risco,
+         encaminhamento = v_encam,
+         especialidade_sugerida_id = COALESCE(v_espec, 1)
+   WHERE id = p_triagem_id;
+
+  INSERT INTO autoatendimentos (usuario_id, servico, canal, resolvido)
+  SELECT usuario_id, 'triagem', 'app', TRUE FROM pacientes WHERE id = p_paciente_id;
+
+  COMMIT;
+END$$
+
+-- ---------------------------------------------------------------------
+-- Agendamento com validação da grade do profissional + pagamento pendente
+-- ---------------------------------------------------------------------
+CREATE PROCEDURE sp_agendar_consulta(
+  IN  p_paciente_id     INT UNSIGNED,
+  IN  p_profissional_id INT UNSIGNED,
+  IN  p_data_hora       DATETIME,
+  IN  p_modalidade      VARCHAR(15),
+  IN  p_canal           VARCHAR(20),
+  IN  p_triagem_id      BIGINT UNSIGNED,
+  IN  p_metodo_pag      VARCHAR(10),
+  OUT p_agendamento_id  BIGINT UNSIGNED
+)
+BEGIN
+  DECLARE v_valor DECIMAL(8,2);
+
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+  BEGIN
+    ROLLBACK;
+    RESIGNAL;
+  END;
+
+  IF NOT EXISTS (
+      SELECT 1 FROM disponibilidades
+      WHERE profissional_id = p_profissional_id
+        AND dia_semana = DAYOFWEEK(p_data_hora)
+        AND TIME(p_data_hora) >= hora_inicio
+        AND TIME(p_data_hora) <  hora_fim) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Profissional não atende neste dia/horário.';
+  END IF;
+
+  START TRANSACTION;
+
+  INSERT INTO agendamentos (paciente_id, profissional_id, triagem_id, data_hora, modalidade, canal_origem)
+  VALUES (p_paciente_id, p_profissional_id, p_triagem_id, p_data_hora,
+          COALESCE(p_modalidade, 'teleconsulta'), COALESCE(p_canal, 'app'));
+  SET p_agendamento_id = LAST_INSERT_ID();
+
+  SELECT valor_consulta INTO v_valor FROM profissionais WHERE id = p_profissional_id;
+
+  INSERT INTO pagamentos (agendamento_id, valor, metodo, status)
+  VALUES (p_agendamento_id,
+          IF(p_metodo_pag = 'convenio', 0, v_valor),
+          COALESCE(p_metodo_pag, 'pix'),
+          IF(p_metodo_pag = 'convenio', 'pago', 'pendente'));
+
+  IF p_canal = 'autoatendimento' THEN
+    INSERT INTO autoatendimentos (usuario_id, servico, canal, resolvido)
+    SELECT usuario_id, 'agendamento', 'app', TRUE FROM pacientes WHERE id = p_paciente_id;
+  END IF;
+
+  COMMIT;
+END$$
+
+-- ---------------------------------------------------------------------
+-- Cancelamento (com estorno se já foi pago)
+-- ---------------------------------------------------------------------
+CREATE PROCEDURE sp_cancelar_agendamento(
+  IN p_agendamento_id BIGINT UNSIGNED,
+  IN p_motivo         VARCHAR(255)
+)
+BEGIN
+  DECLARE v_status VARCHAR(15);
+
+  SELECT status INTO v_status FROM agendamentos WHERE id = p_agendamento_id;
+
+  IF v_status IS NULL THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Agendamento não encontrado.';
+  ELSEIF v_status NOT IN ('agendado','confirmado') THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Só é possível cancelar agendamentos ativos.';
+  END IF;
+
+  UPDATE agendamentos
+     SET status = 'cancelado', motivo_cancelamento = p_motivo
+   WHERE id = p_agendamento_id;
+
+  UPDATE pagamentos
+     SET status = IF(status = 'pago', 'estornado', status)
+   WHERE agendamento_id = p_agendamento_id;
+END$$
+
+-- ---------------------------------------------------------------------
+-- Início da teleconsulta: cria o registro de consulta e o link da sala
+-- ---------------------------------------------------------------------
+CREATE PROCEDURE sp_iniciar_consulta(
+  IN  p_agendamento_id BIGINT UNSIGNED,
+  OUT p_consulta_id    BIGINT UNSIGNED
+)
+BEGIN
+  IF (SELECT status FROM agendamentos WHERE id = p_agendamento_id) NOT IN ('agendado','confirmado') THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Agendamento não está apto a iniciar.';
+  END IF;
+
+  INSERT INTO consultas (agendamento_id, inicio, sala_video)
+  VALUES (p_agendamento_id, NOW(),
+          CONCAT('https://meet.jit.si/telemed-', p_agendamento_id, '-', SUBSTRING(MD5(RAND()), 1, 8)));
+  SET p_consulta_id = LAST_INSERT_ID();
+
+  UPDATE agendamentos SET status = 'em_andamento' WHERE id = p_agendamento_id;
+END$$
+
+-- ---------------------------------------------------------------------
+-- Finalização: grava o prontuário e fecha o agendamento
+-- ---------------------------------------------------------------------
+CREATE PROCEDURE sp_finalizar_consulta(
+  IN p_consulta_id BIGINT UNSIGNED,
+  IN p_anamnese    TEXT,
+  IN p_diagnostico VARCHAR(255),
+  IN p_cid10       VARCHAR(6),
+  IN p_conduta     TEXT
+)
+BEGIN
+  UPDATE consultas
+     SET fim = NOW(), anamnese = p_anamnese, diagnostico = p_diagnostico,
+         cid10 = p_cid10, conduta = p_conduta
+   WHERE id = p_consulta_id;
+
+  UPDATE agendamentos a
+  JOIN consultas c ON c.agendamento_id = a.id
+     SET a.status = 'realizado'
+   WHERE c.id = p_consulta_id;
+END$$
+
+-- ---------------------------------------------------------------------
+-- Relatório gerencial de um mês
+-- ---------------------------------------------------------------------
+CREATE PROCEDURE sp_relatorio_mensal(IN p_ano INT, IN p_mes INT)
+BEGIN
+  DECLARE v_ini DATETIME DEFAULT MAKEDATE(p_ano, 1) + INTERVAL (p_mes - 1) MONTH;
+  DECLARE v_fim DATETIME DEFAULT MAKEDATE(p_ano, 1) + INTERVAL p_mes MONTH;
+
+  -- 1) Resumo de agendamentos
+  SELECT COUNT(*) AS total,
+         SUM(status='realizado') AS realizados,
+         SUM(status='cancelado') AS cancelados,
+         SUM(status='faltou')    AS faltas,
+         SUM(modalidade='teleconsulta') AS teleconsultas
+  FROM agendamentos
+  WHERE data_hora >= v_ini AND data_hora < v_fim;
+
+  -- 2) Faturamento
+  SELECT metodo, COUNT(*) AS qtd, SUM(valor) AS total
+  FROM pagamentos
+  WHERE status = 'pago' AND pago_em >= v_ini AND pago_em < v_fim
+  GROUP BY metodo;
+
+  -- 3) Triagens por classificação de risco
+  SELECT classificacao_risco, COUNT(*) AS qtd
+  FROM triagens
+  WHERE data_hora >= v_ini AND data_hora < v_fim
+  GROUP BY classificacao_risco
+  ORDER BY FIELD(classificacao_risco,'vermelho','laranja','amarelo','verde','azul');
+END$$
+
+DELIMITER ;
+
+-- =====================================================================
+--  TELEMED+  |  Arquivo 03 - Gerador de dados em massa ("Big Data")
+--  Rode depois do 01 e do 02.
+--
+--  Gera dados sintéticos e coerentes entre si (pacientes, médicos,
+--  triagens, agendamentos, consultas, prescrições, pagamentos,
+--  avaliações, autoatendimento, sinais vitais e logs).
+--
+--  Tudo é feito "em conjunto" (INSERT ... SELECT), sem loop linha a linha,
+--  por isso milhões de linhas levam poucos minutos.
+--
+--  O "aleatório" usa CRC32 do número da linha: os dados são sempre
+--  os mesmos a cada execução (reprodutível — bom para relatório).
+--
+--  >>> No MySQL Workbench, aumente o timeout antes de rodar:
+--      Edit > Preferences > SQL Editor > DBMS connection read timeout = 3600
+-- =====================================================================
+USE telemed;
+
+DROP FUNCTION  IF EXISTS fn_hash;
+DROP FUNCTION  IF EXISTS fn_dia_util;
+DROP PROCEDURE IF EXISTS sp_gerar_dados;
+
+DELIMITER $$
+
+-- Número pseudoaleatório 0..(p_max-1) a partir de (linha, "semente")
+CREATE FUNCTION fn_hash(p_n BIGINT, p_salt VARCHAR(10), p_max INT)
+RETURNS INT DETERMINISTIC NO SQL
+RETURN MOD(CRC32(CONCAT(p_salt, '-', p_n)), p_max)$$
+
+-- Dia útil a partir de 2024-01-01 (segunda-feira) + k dias; pula fim de semana
+CREATE FUNCTION fn_dia_util(p_k INT)
+RETURNS DATE DETERMINISTIC NO SQL
+RETURN DATE('2024-01-01') + INTERVAL (p_k + CASE MOD(p_k, 7) WHEN 5 THEN 2 WHEN 6 THEN 1 ELSE 0 END) DAY$$
+
+CREATE PROCEDURE sp_gerar_dados(
+  IN p_pacientes     INT,   -- ex.: 50000
+  IN p_profissionais INT,   -- ex.: 800
+  IN p_agendamentos  INT,   -- ex.: 500000
+  IN p_sinais        INT,   -- ex.: 3000000
+  IN p_autoatend     INT,   -- ex.: 300000
+  IN p_logs          INT    -- ex.: 1000000
+)
+BEGIN
+  -- senha de todos os usuários gerados: senha123 (hash scrypt, igual ao da API)
+  DECLARE v_hash VARCHAR(255) DEFAULT
+    'scrypt$a1b2c3d4e5f60718293a4b5c6d7e8f90$74d4a0f1c672ef546d2a89284a989060c79a514e724470fa726d6cdca54758096ab324e4777a93d686e47843f05bd47995a4be9a518a3fe4a2474a25dd64adef';
+  DECLARE v_lote   INT DEFAULT 1000000;
+  DECLARE v_feito  BIGINT DEFAULT 0;
+  DECLARE v_qtd    INT;
+  DECLARE v_resto  INT;
+  DECLARE v_dias    INT DEFAULT DATEDIFF(CURDATE() + INTERVAL 4 MONTH, '2024-01-01'); -- agenda vai até +4 meses
+  DECLARE v_passado INT DEFAULT DATEDIFF(CURDATE(), '2024-01-01') - 6;                -- histórico até hoje
+
+  SET @carga_massa = 1;                       -- desliga validações dos triggers
+  SET FOREIGN_KEY_CHECKS = 0;
+
+  -- -------------------------------------------------------------------
+  -- Tabela auxiliar de sequência 1..1.000.000
+  -- -------------------------------------------------------------------
+  DROP TABLE IF EXISTS aux_seq;
+  CREATE TABLE aux_seq (n INT UNSIGNED PRIMARY KEY) ENGINE=InnoDB;
+  INSERT INTO aux_seq (n)
+  WITH RECURSIVE d AS (SELECT 0 AS x UNION ALL SELECT x + 1 FROM d WHERE x < 9)
+  SELECT a.x + b.x*10 + c.x*100 + e.x*1000 + f.x*10000 + g.x*100000 + 1
+  FROM d a, d b, d c, d e, d f, d g;
+
+  -- -------------------------------------------------------------------
+  -- 1. Usuários: 1 admin + profissionais + pacientes
+  -- -------------------------------------------------------------------
+  INSERT INTO usuarios (nome, email, senha_hash, cpf, telefone, data_nascimento, sexo, tipo, aceite_lgpd_em, criado_em)
+  VALUES ('Administrador', 'admin@telemed.com', v_hash, '00000000000', '19999990000', '1990-01-01', 'O', 'admin', NOW(), '2023-12-01');
+
+  INSERT INTO usuarios (nome, email, senha_hash, cpf, telefone, data_nascimento, sexo, tipo, aceite_lgpd_em, criado_em)
+  SELECT CONCAT(IF(fn_hash(n,'sx',2)=0,'Dra. ','Dr. '),
+                ELT(1+fn_hash(n,'pn',20),'Ana','Bruno','Carla','Daniel','Eduarda','Felipe','Gabriela','Henrique','Isabela','João',
+                    'Karina','Lucas','Mariana','Nicolas','Olívia','Pedro','Renata','Samuel','Thaís','Vinícius'), ' ',
+                ELT(1+fn_hash(n,'ps',20),'Silva','Santos','Oliveira','Souza','Lima','Pereira','Costa','Ferreira','Almeida','Ribeiro',
+                    'Carvalho','Gomes','Martins','Araújo','Rocha','Barbosa','Mendes','Nunes','Moura','Teixeira')),
+         CONCAT('prof', n, '@telemed.com'),
+         v_hash,
+         LPAD(90000000000 + n, 11, '0'),
+         CONCAT('1998', LPAD(fn_hash(n,'tel',10000000), 7, '0')),
+         DATE('1960-01-01') + INTERVAL fn_hash(n,'nasc',13000) DAY,
+         IF(fn_hash(n,'sx',2)=0,'F','M'),
+         'profissional',
+         '2024-01-01',
+         DATE('2023-06-01') + INTERVAL fn_hash(n,'cad',200) DAY
+  FROM aux_seq WHERE n <= p_profissionais;
+
+  INSERT INTO usuarios (nome, email, senha_hash, cpf, telefone, data_nascimento, sexo, tipo, aceite_lgpd_em, criado_em)
+  SELECT CONCAT(ELT(1+fn_hash(n,'nn',30),'Alice','Arthur','Beatriz','Bernardo','Camila','Caio','Débora','Davi','Elisa','Enzo',
+                    'Fernanda','Gustavo','Helena','Heitor','Júlia','Lorenzo','Laura','Matheus','Manuela','Miguel',
+                    'Natália','Otávio','Patrícia','Rafael','Sofia','Theo','Valentina','Vitor','Yasmin','Lara'), ' ',
+                ELT(1+fn_hash(n,'s1',25),'Silva','Santos','Oliveira','Souza','Rodrigues','Ferreira','Alves','Pereira','Lima','Gomes',
+                    'Costa','Ribeiro','Martins','Carvalho','Almeida','Lopes','Soares','Fernandes','Vieira','Barbosa',
+                    'Rocha','Dias','Nascimento','Andrade','Moreira'), ' ',
+                ELT(1+fn_hash(n,'s2',10),'Prado','Campos','Freitas','Cardoso','Ramos','Pinto','Cunha','Machado','Reis','Duarte')),
+         CONCAT('paciente', n, '@email.com'),
+         v_hash,
+         LPAD(10000000000 + n, 11, '0'),
+         CONCAT('199', LPAD(fn_hash(n,'tel',100000000), 8, '0')),
+         DATE('1940-01-01') + INTERVAL fn_hash(n,'nasc',30000) DAY,
+         ELT(1+fn_hash(n,'sx',100) DIV 49, 'F','M','O'),   -- ~49% F, ~49% M, ~2% O
+         'paciente',
+         DATE('2024-01-01') + INTERVAL fn_hash(n,'cad',700) DAY,
+         DATE('2024-01-01') + INTERVAL fn_hash(n,'cad',700) DAY
+  FROM aux_seq WHERE n <= p_pacientes;
+
+  -- -------------------------------------------------------------------
+  -- 2. Profissionais + grade de atendimento (seg a sex)
+  -- -------------------------------------------------------------------
+  INSERT INTO profissionais (usuario_id, especialidade_id, conselho, numero_registro, uf_registro, valor_consulta)
+  SELECT u.id, x.esp,
+         CASE x.esp WHEN 6 THEN 'CRP' WHEN 12 THEN 'CRN' WHEN 15 THEN 'CREFITO' ELSE 'CRM' END,
+         LPAD(100000 + x.n, 6, '0'),
+         ELT(1+fn_hash(x.n,'uf',6),'SP','SP','SP','MG','RJ','PR'),
+         120 + 10 * fn_hash(x.n,'val',29)                      -- R$120 a R$400
+  FROM (SELECT n, IF(n <= 15, n, 1 + fn_hash(n,'esp',15)) AS esp
+        FROM aux_seq WHERE n <= p_profissionais) x
+  JOIN usuarios u ON u.email = CONCAT('prof', x.n, '@telemed.com');
+
+  INSERT INTO disponibilidades (profissional_id, dia_semana, hora_inicio, hora_fim, duracao_min)
+  SELECT p.id, s.n + 1,
+         IF(fn_hash(p.id,'turno',3)=2, '13:00:00', '08:00:00'),
+         IF(fn_hash(p.id,'turno',3)=1, '12:00:00', '18:00:00'),
+         30
+  FROM profissionais p
+  JOIN aux_seq s ON s.n BETWEEN 1 AND 5;     -- dia_semana 2..6 = seg..sex
+
+  -- índice auxiliar: n-ésimo profissional de cada especialidade
+  DROP TABLE IF EXISTS aux_prof;
+  CREATE TABLE aux_prof (
+    especialidade_id SMALLINT UNSIGNED, rn INT, id INT UNSIGNED, total INT,
+    PRIMARY KEY (especialidade_id, rn));
+  INSERT INTO aux_prof
+  SELECT especialidade_id,
+         ROW_NUMBER() OVER (PARTITION BY especialidade_id ORDER BY id),
+         id,
+         COUNT(*)     OVER (PARTITION BY especialidade_id)
+  FROM profissionais;
+
+  -- -------------------------------------------------------------------
+  -- 3. Pacientes
+  -- -------------------------------------------------------------------
+  INSERT INTO pacientes (usuario_id, cartao_sus, convenio_id, tipo_sanguineo, alergias, cidade, uf)
+  SELECT u.id,
+         IF(fn_hash(u.id,'sus',10) < 7, LPAD(fn_hash(u.id,'sus2',2000000000), 15, '7'), NULL),
+         1 + fn_hash(u.id,'conv',8),
+         ELT(1+fn_hash(u.id,'sang',8),'O+','O+','A+','A+','B+','O-','A-','AB+'),
+         ELT(1+fn_hash(u.id,'alg',12),NULL,NULL,NULL,NULL,NULL,NULL,NULL,'Dipirona','Penicilina','Lactose','AAS','Frutos do mar'),
+         ELT(1+fn_hash(u.id,'cid',12),'Campinas','Campinas','Campinas','São Paulo','São Paulo','Valinhos','Vinhedo',
+             'Hortolândia','Sumaré','Indaiatuba','Belo Horizonte','Curitiba'),
+         'SP'
+  FROM usuarios u WHERE u.tipo = 'paciente';
+  UPDATE pacientes SET uf = 'MG' WHERE cidade = 'Belo Horizonte';
+  UPDATE pacientes SET uf = 'PR' WHERE cidade = 'Curitiba';
+
+  -- -------------------------------------------------------------------
+  -- 4. Triagens do autoatendimento (~40% do nº de agendamentos)
+  -- -------------------------------------------------------------------
+  SET v_qtd = LEAST(ROUND(p_agendamentos * 0.4), 1000000);
+
+  INSERT INTO triagens (paciente_id, data_hora, queixa_principal, pontuacao, classificacao_risco, encaminhamento, especialidade_sugerida_id)
+  SELECT 1 + fn_hash(n,'tpac',p_pacientes),
+         TIMESTAMP(fn_dia_util(fn_hash(n,'tdia',v_passado))) + INTERVAL (7 + fn_hash(n,'th',14)) HOUR + INTERVAL fn_hash(n,'tm',60) MINUTE,
+         ELT(1+fn_hash(n,'tq',10),'Estou com febre há 2 dias','Dor de cabeça forte','Tosse persistente','Dor nas costas',
+             'Crises de ansiedade','Manchas na pele','Dor de garganta','Cansaço o tempo todo','Dor no peito','Falta de ar'),
+         CASE r.cls WHEN 1 THEN 1+fn_hash(n,'pt',11) WHEN 2 THEN 12+fn_hash(n,'pt',23) WHEN 3 THEN 35+fn_hash(n,'pt',25)
+                    WHEN 4 THEN 60+fn_hash(n,'pt',30) ELSE 70+fn_hash(n,'pt',50) END,
+         ELT(r.cls,'azul','verde','amarelo','laranja','vermelho'),
+         ELT(r.cls,'autocuidado','teleconsulta','teleconsulta','presencial','emergencia'),
+         1 + fn_hash(n,'tesp',15)
+  FROM (SELECT n,
+               CASE WHEN fn_hash(n,'cls',100) < 30 THEN 1 WHEN fn_hash(n,'cls',100) < 65 THEN 2
+                    WHEN fn_hash(n,'cls',100) < 85 THEN 3 WHEN fn_hash(n,'cls',100) < 96 THEN 4 ELSE 5 END AS cls
+        FROM aux_seq WHERE n <= v_qtd) r;
+
+  INSERT IGNORE INTO triagem_sintomas (triagem_id, sintoma_id, intensidade)
+  SELECT t.id, 1 + fn_hash(t.id * 10 + k.n, 'sint', 24), 1 + fn_hash(t.id * 10 + k.n, 'int', 10)
+  FROM triagens t
+  JOIN aux_seq k ON k.n <= 1 + fn_hash(t.id,'qs',3);           -- 1 a 3 sintomas
+
+  -- -------------------------------------------------------------------
+  -- 5. Agendamentos
+  --    5a) vindos da triagem (mesmo paciente, especialidade sugerida, 1-5 dias depois)
+  -- -------------------------------------------------------------------
+  INSERT INTO agendamentos (paciente_id, profissional_id, triagem_id, data_hora, modalidade, canal_origem, criado_em)
+  SELECT t.paciente_id,
+         ap.id,
+         t.id,
+         TIMESTAMP(DATE(t.data_hora) + INTERVAL (1 + fn_hash(t.id,'gap',5)) DAY)
+           + INTERVAL (8 + fn_hash(t.id,'ah',9)) HOUR + INTERVAL (30 * fn_hash(t.id,'am',2)) MINUTE,
+         IF(t.encaminhamento = 'presencial', 'presencial', 'teleconsulta'),
+         'autoatendimento',
+         t.data_hora
+  FROM triagens t
+  JOIN (SELECT especialidade_id, MAX(total) AS total FROM aux_prof GROUP BY especialidade_id) tot
+       ON tot.especialidade_id = t.especialidade_sugerida_id
+  JOIN aux_prof ap
+       ON ap.especialidade_id = t.especialidade_sugerida_id
+      AND ap.rn = 1 + fn_hash(t.id,'aprof', tot.total)
+  WHERE t.encaminhamento IN ('teleconsulta','presencial');
+
+  -- fim de semana -> segunda-feira
+  UPDATE agendamentos
+     SET data_hora = data_hora + INTERVAL IF(DAYOFWEEK(data_hora)=7, 2, 1) DAY
+   WHERE DAYOFWEEK(data_hora) IN (1,7);
+
+  --    5b) agendamentos diretos (sem triagem), em lotes de até 1 milhão
+  SET v_resto = p_agendamentos - (SELECT COUNT(*) FROM agendamentos);
+  SET v_feito = 0;
+  WHILE v_resto > 0 DO
+    SET v_qtd = LEAST(v_resto, v_lote);
+    INSERT INTO agendamentos (paciente_id, profissional_id, data_hora, modalidade, canal_origem, criado_em)
+    SELECT 1 + fn_hash(n + v_feito,'apac',p_pacientes),
+           1 + fn_hash(n + v_feito,'aprf',p_profissionais),
+           TIMESTAMP(fn_dia_util(fn_hash(n + v_feito,'adia',v_dias)))
+             + INTERVAL (8 + fn_hash(n + v_feito,'ah',9)) HOUR + INTERVAL (30 * fn_hash(n + v_feito,'am',2)) MINUTE,
+           IF(fn_hash(n + v_feito,'mod',100) < 70, 'teleconsulta', 'presencial'),
+           ELT(1 + fn_hash(n + v_feito,'can',10) DIV 4, 'app','app','central'),   -- 40% app, 40% app, 20% central
+           LEAST(NOW(), TIMESTAMP(fn_dia_util(fn_hash(n + v_feito,'adia',v_dias))) - INTERVAL (1 + fn_hash(n + v_feito,'ant',30)) DAY)
+    FROM aux_seq WHERE n <= v_qtd;
+    SET v_feito = v_feito + v_qtd;
+    SET v_resto = v_resto - v_qtd;
+  END WHILE;
+
+  -- status coerente com a data (passado x futuro)
+  UPDATE agendamentos
+     SET status = CASE
+           WHEN data_hora < NOW() THEN
+             CASE WHEN fn_hash(id,'st',100) < 74 THEN 'realizado'
+                  WHEN fn_hash(id,'st',100) < 86 THEN 'cancelado'
+                  ELSE 'faltou' END
+           ELSE IF(fn_hash(id,'st',100) < 70, 'agendado', IF(fn_hash(id,'st',100) < 92, 'confirmado', 'cancelado'))
+         END;
+  UPDATE agendamentos
+     SET motivo_cancelamento = ELT(1+fn_hash(id,'mot',5),'Imprevisto pessoal','Melhorou dos sintomas',
+                                   'Conflito de horário','Problema de conexão','Remarcado com outro profissional')
+   WHERE status = 'cancelado';
+
+  -- -------------------------------------------------------------------
+  -- 6. Consultas realizadas (prontuário)
+  -- -------------------------------------------------------------------
+  INSERT INTO consultas (agendamento_id, inicio, fim, sala_video, anamnese, diagnostico, cid10, conduta)
+  SELECT a.id,
+         a.data_hora + INTERVAL fn_hash(a.id,'atr',10) MINUTE,
+         a.data_hora + INTERVAL (fn_hash(a.id,'atr',10) + 15 + fn_hash(a.id,'dur',30)) MINUTE,
+         IF(a.modalidade='teleconsulta', CONCAT('https://meet.jit.si/telemed-', a.id), NULL),
+         'Paciente relata queixa principal conforme triagem. Sem outras intercorrências.',
+         ELT(1+d.k,'Infecção de vias aéreas superiores','Hipertensão essencial','Diabetes tipo 2','Ansiedade generalizada',
+             'Episódio depressivo','Lombalgia','Cefaleia tensional','Dermatite','Gastrite','Rinite alérgica',
+             'Faringite aguda','Asma','Hipotireoidismo','Enxaqueca','Check-up de rotina'),
+         ELT(1+d.k,'J06.9','I10','E11','F41.1','F32','M54.5','G44.2','L30.9','K29.7','J30.4',
+             'J02.9','J45','E03.9','G43','Z00.0'),
+         ELT(1+fn_hash(a.id,'cond',4),'Orientações gerais e retorno em 30 dias.','Prescrição medicamentosa e reavaliação.',
+             'Solicitação de exames complementares.','Encaminhamento para especialista.')
+  FROM agendamentos a
+  JOIN (SELECT id, fn_hash(id,'diag',15) AS k FROM agendamentos WHERE status = 'realizado') d ON d.id = a.id;
+
+  -- Prescrições (~60% das consultas, 1 ou 2 itens)
+  INSERT INTO prescricoes (consulta_id, medicamento, dosagem, posologia, duracao_dias, criado_em)
+  SELECT c.id,
+         ELT(1+fn_hash(c.id * 3 + s.n,'med',12),'Dipirona','Paracetamol','Amoxicilina','Losartana','Metformina','Sertralina','Omeprazol',
+             'Loratadina','Ibuprofeno','Levotiroxina','Salbutamol','Escitalopram'),
+         ELT(1+fn_hash(c.id * 3 + s.n,'med',12),'500 mg','750 mg','500 mg','50 mg','850 mg','50 mg','20 mg','10 mg','400 mg','50 mcg','100 mcg/dose','10 mg'),
+         ELT(1+fn_hash(c.id + s.n,'pos',4),'1 vez ao dia','2 vezes ao dia','A cada 8 horas','Se necessário'),
+         ELT(1+fn_hash(c.id + s.n,'dd',4), 5, 7, 30, 90),
+         c.fim
+  FROM consultas c
+  JOIN aux_seq s ON s.n <= 1 + fn_hash(c.id,'qp',2)
+  WHERE fn_hash(c.id,'tempresc',10) < 6;
+
+  -- Exames (~30% das consultas)
+  INSERT INTO exames_solicitados (consulta_id, exame, status)
+  SELECT id,
+         ELT(1+fn_hash(id,'ex',8),'Hemograma completo','Glicemia de jejum','Hemoglobina glicada','TSH',
+             'Perfil lipídico','Raio-X de tórax','Eletrocardiograma','Ultrassom abdominal'),
+         IF(inicio < NOW() - INTERVAL 15 DAY, 'resultado_disponivel', 'solicitado')
+  FROM consultas WHERE fn_hash(id,'temex',10) < 3;
+
+  -- -------------------------------------------------------------------
+  -- 7. Pagamentos
+  -- -------------------------------------------------------------------
+  INSERT INTO pagamentos (agendamento_id, valor, metodo, status, pago_em)
+  SELECT a.id,
+         IF(pa.convenio_id = 1, p.valor_consulta, 0),                    -- 1 = Particular
+         IF(pa.convenio_id = 1, ELT(1+fn_hash(a.id,'met',3),'pix','cartao','boleto'), 'convenio'),
+         CASE a.status WHEN 'realizado' THEN 'pago' WHEN 'faltou' THEN 'pago'
+                       WHEN 'cancelado' THEN IF(fn_hash(a.id,'est',2)=0,'estornado','pendente')
+                       ELSE IF(fn_hash(a.id,'pp',2)=0,'pago','pendente') END,
+         CASE WHEN a.status IN ('realizado','faltou') THEN a.criado_em + INTERVAL 1 HOUR
+              WHEN a.status = 'cancelado' THEN a.criado_em + INTERVAL 1 HOUR
+              ELSE IF(fn_hash(a.id,'pp',2)=0, a.criado_em + INTERVAL 1 HOUR, NULL) END
+  FROM agendamentos a
+  JOIN pacientes pa     ON pa.id = a.paciente_id
+  JOIN profissionais p  ON p.id  = a.profissional_id;
+  UPDATE pagamentos SET pago_em = NULL WHERE status = 'pendente';
+
+  -- -------------------------------------------------------------------
+  -- 8. Avaliações (~50% das consultas) e nota média dos profissionais
+  -- -------------------------------------------------------------------
+  INSERT INTO avaliacoes (consulta_id, nota, comentario, criado_em)
+  SELECT id,
+         ELT(1+fn_hash(id,'nota',20), 5,5,5,5,5,5,5,5,4,4,4,4,4,3,3,3,2,2,1,5),
+         ELT(1+fn_hash(id,'com',6),'Ótimo atendimento!','Médico muito atencioso.',NULL,
+             'Consulta rápida e objetiva.','A conexão caiu algumas vezes.',NULL),
+         fim + INTERVAL 2 HOUR
+  FROM consultas WHERE fn_hash(id,'temav',2) = 0;
+
+  UPDATE profissionais p
+  JOIN (SELECT a.profissional_id, ROUND(AVG(av.nota),2) AS media, COUNT(*) AS qtd
+        FROM avaliacoes av
+        JOIN consultas c    ON c.id = av.consulta_id
+        JOIN agendamentos a ON a.id = c.agendamento_id
+        GROUP BY a.profissional_id) x ON x.profissional_id = p.id
+  SET p.nota_media = x.media, p.total_avaliacoes = x.qtd;
+
+  -- -------------------------------------------------------------------
+  -- 9. Autoatendimento (outros serviços além da triagem)
+  -- -------------------------------------------------------------------
+  INSERT INTO autoatendimentos (usuario_id, servico, canal, data_hora, duracao_seg, resolvido)
+  SELECT pa.usuario_id, 'triagem', 'app', t.data_hora, 60 + fn_hash(t.id,'dur',240), TRUE
+  FROM triagens t JOIN pacientes pa ON pa.id = t.paciente_id;
+
+  SET v_resto = p_autoatend;
+  SET v_feito = 0;
+  WHILE v_resto > 0 DO
+    SET v_qtd = LEAST(v_resto, v_lote);
+    INSERT INTO autoatendimentos (usuario_id, servico, canal, data_hora, duracao_seg, resolvido)
+    SELECT p_profissionais + 1 + 1 + fn_hash(n + v_feito,'uu',p_pacientes),   -- ids dos usuários-paciente
+           ELT(1+fn_hash(n + v_feito,'srv',7),'agendamento','cancelamento','reagendamento','segunda_via',
+               'resultado_exame','faq','chat'),
+           ELT(1+fn_hash(n + v_feito,'ch',10),'app','app','app','app','app','web','web','totem','whatsapp','whatsapp'),
+           TIMESTAMP(DATE('2024-01-01') + INTERVAL fn_hash(n + v_feito,'adt',v_passado) DAY)
+             + INTERVAL fn_hash(n + v_feito,'ahr',86400) SECOND,
+           20 + fn_hash(n + v_feito,'adur',600),
+           fn_hash(n + v_feito,'res',100) < 82
+    FROM aux_seq WHERE n <= v_qtd;
+    SET v_feito = v_feito + v_qtd;
+    SET v_resto = v_resto - v_qtd;
+  END WHILE;
+
+  -- -------------------------------------------------------------------
+  -- 10. Sinais vitais (tabela particionada - maior volume do banco)
+  -- -------------------------------------------------------------------
+  SET v_resto = p_sinais;
+  SET v_feito = 0;
+  WHILE v_resto > 0 DO
+    SET v_qtd = LEAST(v_resto, v_lote);
+    INSERT INTO sinais_vitais (paciente_id, data_hora, tipo, valor, origem)
+    SELECT 1 + fn_hash(n + v_feito,'svp',p_pacientes),
+           TIMESTAMP(DATE('2024-01-01') + INTERVAL fn_hash(n + v_feito,'svd',v_passado) DAY)
+             + INTERVAL fn_hash(n + v_feito,'svh',86400) SECOND,
+           ELT(1+x.t,'frequencia_cardiaca','spo2','pressao_sistolica','pressao_diastolica','temperatura','glicemia'),
+           CASE x.t
+             WHEN 0 THEN 55 + fn_hash(n + v_feito,'v',66)                    -- 55-120 bpm
+             WHEN 1 THEN 88 + fn_hash(n + v_feito,'v',13)                    -- 88-100 %
+             WHEN 2 THEN 95 + fn_hash(n + v_feito,'v',76)                    -- 95-170 mmHg
+             WHEN 3 THEN 60 + fn_hash(n + v_feito,'v',46)                    -- 60-105 mmHg
+             WHEN 4 THEN 35.5 + fn_hash(n + v_feito,'v',41) / 10             -- 35.5-39.5 °C
+             ELSE        70 + fn_hash(n + v_feito,'v',181)                   -- 70-250 mg/dL
+           END,
+           IF(fn_hash(n + v_feito,'ori',10) < 6, 'dispositivo', 'manual')
+    FROM (SELECT n, fn_hash(n + v_feito,'svt',6) AS t FROM aux_seq WHERE n <= v_qtd) x;
+    SET v_feito = v_feito + v_qtd;
+    SET v_resto = v_resto - v_qtd;
+  END WHILE;
+
+  -- -------------------------------------------------------------------
+  -- 11. Logs de auditoria (tabela particionada)
+  -- -------------------------------------------------------------------
+  SET v_resto = p_logs;
+  SET v_feito = 0;
+  WHILE v_resto > 0 DO
+    SET v_qtd = LEAST(v_resto, v_lote);
+    INSERT INTO logs_auditoria (usuario_id, acao, tabela, registro_id, detalhes, ip, data_hora)
+    SELECT 1 + fn_hash(n + v_feito,'lu',p_pacientes + p_profissionais + 1),
+           ELT(1+fn_hash(n + v_feito,'la',6),'LOGIN','LOGIN','LOGIN','VIEW_PRONTUARIO','UPDATE','LOGOUT'),
+           NULL, NULL, NULL,
+           CONCAT('177.', fn_hash(n + v_feito,'i1',256), '.', fn_hash(n + v_feito,'i2',256), '.', fn_hash(n + v_feito,'i3',256)),
+           TIMESTAMP(DATE('2024-01-01') + INTERVAL fn_hash(n + v_feito,'ld',v_passado) DAY)
+             + INTERVAL fn_hash(n + v_feito,'lh',86400) SECOND
+    FROM aux_seq WHERE n <= v_qtd;
+    SET v_feito = v_feito + v_qtd;
+    SET v_resto = v_resto - v_qtd;
+  END WHILE;
+
+  DROP TABLE IF EXISTS aux_seq;
+  DROP TABLE IF EXISTS aux_prof;
+  SET FOREIGN_KEY_CHECKS = 1;
+  SET @carga_massa = 0;
+
+  -- Resumo do que foi gerado
+  SELECT 'usuarios' AS tabela, COUNT(*) AS linhas FROM usuarios
+  UNION ALL SELECT 'pacientes',          COUNT(*) FROM pacientes
+  UNION ALL SELECT 'profissionais',      COUNT(*) FROM profissionais
+  UNION ALL SELECT 'disponibilidades',   COUNT(*) FROM disponibilidades
+  UNION ALL SELECT 'triagens',           COUNT(*) FROM triagens
+  UNION ALL SELECT 'triagem_sintomas',   COUNT(*) FROM triagem_sintomas
+  UNION ALL SELECT 'agendamentos',       COUNT(*) FROM agendamentos
+  UNION ALL SELECT 'consultas',          COUNT(*) FROM consultas
+  UNION ALL SELECT 'prescricoes',        COUNT(*) FROM prescricoes
+  UNION ALL SELECT 'exames_solicitados', COUNT(*) FROM exames_solicitados
+  UNION ALL SELECT 'pagamentos',         COUNT(*) FROM pagamentos
+  UNION ALL SELECT 'avaliacoes',         COUNT(*) FROM avaliacoes
+  UNION ALL SELECT 'autoatendimentos',   COUNT(*) FROM autoatendimentos
+  UNION ALL SELECT 'sinais_vitais',      COUNT(*) FROM sinais_vitais
+  UNION ALL SELECT 'logs_auditoria',     COUNT(*) FROM logs_auditoria;
+END$$
+
+DELIMITER ;
+
+-- =====================================================================
+-- EXECUÇÃO
+-- Escolha UMA das chamadas abaixo.
+-- =====================================================================
+
+-- Teste rápido (~1 minuto, ~150 mil linhas):
+-- CALL sp_gerar_dados(5000, 100, 30000, 50000, 20000, 30000);
+
+-- Versão "Big Data" (~5 a 15 minutos, ~6 milhões de linhas):
+CALL sp_gerar_dados(50000, 800, 500000, 3000000, 300000, 1000000);
+
+ANALYZE TABLE usuarios, pacientes, profissionais, triagens, agendamentos,
+              consultas, pagamentos, avaliacoes, autoatendimentos, sinais_vitais, logs_auditoria;
+
+-- =====================================================================
+--  TELEMED+  |  Arquivo 04 - Consultas analíticas (Big Data / BI)
+--  Use para o relatório e para mostrar o banco funcionando.
+-- =====================================================================
+USE telemed;
+
+-- 1) Volume total por tabela (tamanho do "Big Data")
+SELECT table_name AS tabela,
+       table_rows AS linhas_aprox,
+       ROUND((data_length + index_length) / 1024 / 1024, 1) AS tamanho_mb
+FROM information_schema.tables
+WHERE table_schema = 'telemed' AND table_type = 'BASE TABLE'
+ORDER BY tamanho_mb DESC;
+
+-- 2) Indicadores por especialidade
+SELECT * FROM vw_indicadores_especialidade ORDER BY total_agendamentos DESC;
+
+-- 3) Evolução mensal de agendamentos (série temporal)
+SELECT * FROM vw_agendamentos_mensal ORDER BY mes;
+
+-- 4) Taxa de faltas por dia da semana e horário (ajuda a planejar a agenda)
+SELECT ELT(x.dia_num,'Dom','Seg','Ter','Qua','Qui','Sex','Sáb') AS dia, x.hora, x.total, x.pct_faltas
+FROM (SELECT DAYOFWEEK(data_hora) AS dia_num,
+             HOUR(data_hora)      AS hora,
+             COUNT(*)             AS total,
+             ROUND(100 * AVG(status = 'faltou'), 2) AS pct_faltas
+      FROM agendamentos
+      WHERE data_hora < NOW()
+      GROUP BY dia_num, hora) x
+ORDER BY x.dia_num, x.hora;
+
+-- 5) Teleconsulta x presencial: faltas e avaliação
+SELECT a.modalidade,
+       COUNT(*)                               AS agendamentos,
+       ROUND(100 * AVG(a.status = 'faltou'), 2) AS pct_faltas,
+       ROUND(AVG(av.nota), 2)                 AS nota_media
+FROM agendamentos a
+LEFT JOIN consultas c  ON c.agendamento_id = a.id
+LEFT JOIN avaliacoes av ON av.consulta_id = c.id
+GROUP BY a.modalidade;
+
+-- 6) Funil do autoatendimento: triagem -> encaminhamento -> consulta realizada
+SELECT t.classificacao_risco,
+       t.encaminhamento,
+       COUNT(DISTINCT t.id)                         AS triagens,
+       COUNT(DISTINCT a.id)                         AS viraram_agendamento,
+       COUNT(DISTINCT IF(a.status='realizado', a.id, NULL)) AS consultas_realizadas
+FROM triagens t
+LEFT JOIN agendamentos a ON a.triagem_id = t.id
+GROUP BY t.classificacao_risco, t.encaminhamento
+ORDER BY FIELD(t.classificacao_risco,'vermelho','laranja','amarelo','verde','azul');
+
+-- 7) Sintomas mais relatados na triagem
+SELECT s.nome, COUNT(*) AS vezes, ROUND(AVG(ts.intensidade),1) AS intensidade_media
+FROM triagem_sintomas ts
+JOIN sintomas s ON s.id = ts.sintoma_id
+GROUP BY s.id, s.nome
+ORDER BY vezes DESC
+LIMIT 10;
+
+-- 8) Resolutividade do autoatendimento por serviço e canal
+SELECT * FROM vw_autoatendimento_resolutividade ORDER BY acessos DESC;
+
+-- 9) Diagnósticos (CID-10) mais frequentes por faixa etária
+SELECT CASE WHEN TIMESTAMPDIFF(YEAR, u.data_nascimento, c.inicio) < 18 THEN '0-17'
+            WHEN TIMESTAMPDIFF(YEAR, u.data_nascimento, c.inicio) < 40 THEN '18-39'
+            WHEN TIMESTAMPDIFF(YEAR, u.data_nascimento, c.inicio) < 60 THEN '40-59'
+            ELSE '60+' END AS faixa_etaria,
+       c.cid10, c.diagnostico, COUNT(*) AS casos
+FROM consultas c
+JOIN agendamentos a ON a.id = c.agendamento_id
+JOIN pacientes p    ON p.id = a.paciente_id
+JOIN usuarios u     ON u.id = p.usuario_id
+GROUP BY faixa_etaria, c.cid10, c.diagnostico
+ORDER BY faixa_etaria, casos DESC;
+
+-- 10) Medicamentos mais prescritos
+SELECT medicamento, COUNT(*) AS prescricoes
+FROM prescricoes GROUP BY medicamento ORDER BY prescricoes DESC;
+
+-- 11) Faturamento mensal por método de pagamento
+SELECT DATE_FORMAT(pago_em,'%Y-%m') AS mes, metodo, COUNT(*) AS qtd, SUM(valor) AS total_reais
+FROM pagamentos
+WHERE status = 'pago'
+GROUP BY mes, metodo
+ORDER BY mes, metodo;
+
+-- 12) Top 10 profissionais (mínimo de 30 avaliações)
+SELECT * FROM vw_ranking_profissionais
+WHERE total_avaliacoes >= 30
+ORDER BY nota_media DESC, total_avaliacoes DESC
+LIMIT 10;
+
+-- 13) Sinais vitais: pacientes com SpO2 baixa (< 92%) nos últimos 90 dias
+--     (consulta que usa a PARTIÇÃO do ano corrente — veja o EXPLAIN abaixo)
+SELECT sv.paciente_id, u.nome, MIN(sv.valor) AS menor_spo2, COUNT(*) AS medicoes_baixas
+FROM sinais_vitais sv
+JOIN pacientes p ON p.id = sv.paciente_id
+JOIN usuarios u  ON u.id = p.usuario_id
+WHERE sv.tipo = 'spo2' AND sv.valor < 92
+  AND sv.data_hora >= NOW() - INTERVAL 90 DAY
+GROUP BY sv.paciente_id, u.nome
+ORDER BY medicoes_baixas DESC
+LIMIT 20;
+
+-- 14) Média móvel de 7 dias da frequência cardíaca de um paciente (função de janela)
+SELECT DATE(data_hora) AS dia,
+       ROUND(AVG(valor),1) AS fc_media_dia,
+       ROUND(AVG(AVG(valor)) OVER (ORDER BY DATE(data_hora) ROWS BETWEEN 6 PRECEDING AND CURRENT ROW),1) AS media_movel_7d
+FROM sinais_vitais
+WHERE paciente_id = 1 AND tipo = 'frequencia_cardiaca'
+GROUP BY DATE(data_hora)
+ORDER BY dia;
+
+-- 15) Prova de desempenho: o MySQL só lê a partição necessária (partition pruning)
+EXPLAIN SELECT COUNT(*) FROM sinais_vitais
+WHERE data_hora BETWEEN '2026-01-01' AND '2026-06-30';
+-- -> coluna "partitions" deve mostrar apenas p2026
+
+-- 16) Prova de desempenho: uso de índice composto
+EXPLAIN SELECT * FROM agendamentos
+WHERE profissional_id = 10 AND data_hora >= '2026-11-01'
+ORDER BY data_hora;
+-- -> "key" deve mostrar idx_ag_prof_data
+
+-- 17) Relatório gerencial pronto (procedure)
+CALL sp_relatorio_mensal(2026, 10);
+
+-- =====================================================================
+-- Testes das regras de negócio (procedures + triggers)
+-- =====================================================================
+
+-- Triagem pelo autoatendimento: dor no peito (8) + falta de ar (7) -> vermelho / emergência
+CALL sp_registrar_triagem(1, 'Dor no peito e falta de ar',
+     '[{"sintoma_id":4,"intensidade":8},{"sintoma_id":3,"intensidade":7}]', @tri);
+SELECT * FROM triagens WHERE id = @tri;
+
+-- Triagem leve: dor de garganta (6x1) + febre (5x2) = 16 pontos -> verde / teleconsulta
+CALL sp_registrar_triagem(2, 'Dor de garganta',
+     '[{"sintoma_id":18,"intensidade":6},{"sintoma_id":1,"intensidade":5}]', @tri2);
+SELECT * FROM triagens WHERE id = @tri2;
+
+-- Agendar no próximo dia útil às 09:15 (ou 14:15) com o profissional 1
+SET @dia := CURDATE() + INTERVAL 1 DAY;
+SET @dia := @dia + INTERVAL IF(DAYOFWEEK(@dia)=7, 2, IF(DAYOFWEEK(@dia)=1, 1, 0)) DAY;
+SET @horario := TIMESTAMP(@dia, IF((SELECT hora_inicio FROM disponibilidades WHERE profissional_id = 1 LIMIT 1) = '13:00:00', '14:15:00', '09:15:00'));
+CALL sp_agendar_consulta(2, 1, @horario, 'teleconsulta', 'autoatendimento', @tri2, 'pix', @ag);
+SELECT * FROM vw_agenda_profissional WHERE agendamento_id = @ag;
+
+-- Tentar agendar o MESMO horário de novo -> o trigger deve bloquear com erro
+-- CALL sp_agendar_consulta(3, 1, @horario, 'teleconsulta', 'app', NULL, 'pix', @ag2);
+
+-- Iniciar e finalizar a teleconsulta, depois avaliar
+CALL sp_iniciar_consulta(@ag, @cons);
+CALL sp_finalizar_consulta(@cons, 'Odinofagia há 3 dias, sem febre alta.', 'Faringite aguda', 'J02.9', 'Sintomáticos e retorno se piora.');
+INSERT INTO avaliacoes (consulta_id, nota, comentario) VALUES (@cons, 5, 'Excelente!');
+SELECT nota_media, total_avaliacoes FROM profissionais WHERE id = 1;   -- atualizado pelo trigger
+
+-- Auditoria gerada automaticamente pelo trigger
+SELECT * FROM logs_auditoria WHERE tabela = 'agendamentos' AND registro_id = @ag;
