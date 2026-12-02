@@ -1,0 +1,137 @@
+### Testes da API TELEMED+
+### Use com a extensão "REST Client" do VS Code (clique em "Send Request" acima de cada bloco)
+### ou copie as chamadas para o Postman / Insomnia.
+
+@api = http://localhost:3000
+
+### 0) API e banco no ar?
+GET {{api}}/
+
+### 1) Login como paciente gerado pelo Big Data (senha de todos: senha123)
+# @name loginPaciente
+POST {{api}}/auth/login
+Content-Type: application/json
+
+{ "email": "paciente1@email.com", "senha": "senha123" }
+
+### guarda o token
+@tokenPac = {{loginPaciente.response.body.token}}
+
+### 2) Lista de sintomas (tela de triagem)
+GET {{api}}/catalogo/sintomas
+Authorization: Bearer {{tokenPac}}
+
+### 3) Triagem do autoatendimento
+POST {{api}}/triagens
+Authorization: Bearer {{tokenPac}}
+Content-Type: application/json
+
+{
+  "queixa": "Dor de garganta e febre",
+  "sintomas": [
+    { "sintoma_id": 18, "intensidade": 6 },
+    { "sintoma_id": 1,  "intensidade": 5 }
+  ]
+}
+
+### 4) Profissionais de uma especialidade
+GET {{api}}/catalogo/profissionais?especialidade_id=14
+Authorization: Bearer {{tokenPac}}
+
+### 5) Horários livres de um profissional (troque a data por um dia útil futuro)
+GET {{api}}/catalogo/profissionais/1/horarios?data=2026-12-02
+Authorization: Bearer {{tokenPac}}
+
+### 6) Agendar (use um horário que apareceu como livre no passo 5)
+POST {{api}}/agendamentos
+Authorization: Bearer {{tokenPac}}
+Content-Type: application/json
+
+{
+  "profissional_id": 1,
+  "data_hora": "2026-12-02 09:00:00",
+  "modalidade": "teleconsulta",
+  "metodo_pagamento": "pix",
+  "canal": "autoatendimento"
+}
+
+### 7) Meus agendamentos futuros
+GET {{api}}/agendamentos/meus?futuros=1
+Authorization: Bearer {{tokenPac}}
+
+### 8) Enviar sinais vitais (ex.: vindos de um oxímetro)
+POST {{api}}/sinais
+Authorization: Bearer {{tokenPac}}
+Content-Type: application/json
+
+{
+  "origem": "dispositivo",
+  "leituras": [
+    { "tipo": "spo2", "valor": 97 },
+    { "tipo": "frequencia_cardiaca", "valor": 78 }
+  ]
+}
+
+### 9) Histórico de SpO2 dos últimos 90 dias (gráfico)
+GET {{api}}/sinais?tipo=spo2&dias=90
+Authorization: Bearer {{tokenPac}}
+
+### 10) Meu prontuário (paciente 1)
+GET {{api}}/consultas/prontuario/1
+Authorization: Bearer {{tokenPac}}
+
+### ---------------- PROFISSIONAL ----------------
+
+# @name loginProf
+POST {{api}}/auth/login
+Content-Type: application/json
+
+{ "email": "prof1@telemed.com", "senha": "senha123" }
+
+###
+@tokenProf = {{loginProf.response.body.token}}
+
+### 11) Minha agenda
+GET {{api}}/agendamentos/meus?futuros=1
+Authorization: Bearer {{tokenProf}}
+
+### 12) Iniciar a teleconsulta (troque 123 pelo id do agendamento do passo 6)
+POST {{api}}/consultas/iniciar/123
+Authorization: Bearer {{tokenProf}}
+
+### 13) Finalizar e salvar prontuário (troque 456 pelo id da consulta do passo 12)
+PATCH {{api}}/consultas/456/finalizar
+Authorization: Bearer {{tokenProf}}
+Content-Type: application/json
+
+{
+  "anamnese": "Odinofagia há 3 dias, febre baixa.",
+  "diagnostico": "Faringite aguda",
+  "cid10": "J02.9",
+  "conduta": "Sintomáticos e retorno se piora.",
+  "prescricoes": [ { "medicamento": "Paracetamol", "dosagem": "750 mg", "posologia": "A cada 8 horas", "duracao_dias": 5 } ],
+  "exames": [ "Hemograma completo" ]
+}
+
+### ---------------- ADMIN ----------------
+
+# @name loginAdmin
+POST {{api}}/auth/login
+Content-Type: application/json
+
+{ "email": "admin@telemed.com", "senha": "senha123" }
+
+###
+@tokenAdmin = {{loginAdmin.response.body.token}}
+
+### 14) Dashboard (Big Data)
+GET {{api}}/admin/dashboard
+Authorization: Bearer {{tokenAdmin}}
+
+### 15) Relatório mensal
+GET {{api}}/admin/relatorio/2026/10
+Authorization: Bearer {{tokenAdmin}}
+
+### 16) Auditoria (LGPD)
+GET {{api}}/admin/auditoria
+Authorization: Bearer {{tokenAdmin}}
